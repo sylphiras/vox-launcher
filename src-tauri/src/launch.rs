@@ -215,7 +215,13 @@ pub async fn launch_instance_with(ctx: &Ctx, id: &str, hooks: LaunchHooks, join:
         features.insert("is_quick_play_singleplayer".into(), true);
         vars.insert("quickPlaySingleplayer".into(), w.clone());
     }
-    let (jvm, mut game) = build_args(&resolved, &vars, &features, &current_platform());
+    let (mut jvm, mut game) = build_args(&resolved, &vars, &features, &current_platform());
+    // Forge/NeoForge tell ModLauncher to skip the plain game jar by name (`${version_name}.jar`), but that name is
+    // the loader's id while the jar on the classpath is the vanilla one. Left alone, the vanilla jar is loaded as a
+    // second "minecraft" module and mods fail with "export package ... to module". Add the real jar name.
+    if let Some(jar) = plan.classpath.last().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()) {
+        ignore_game_jar(&mut jvm, &jar);
+    }
     if let Some((h, p)) = &server {
         if !game.iter().any(|a| a == "--quickPlayMultiplayer") {
             // Minecraft before 1.20 has no quick play; it takes --server and --port instead.
@@ -359,6 +365,16 @@ pub fn parse_env(text: &str) -> Vec<(String, String)> {
 }
 
 /// Runs a command line through the system shell and waits for it.
+/// Adds the vanilla game jar's file name to `-DignoreList=...` (see the note where this is called).
+pub fn ignore_game_jar(jvm: &mut [String], jar: &str) {
+    for a in jvm.iter_mut() {
+        if a.starts_with("-DignoreList=") && !a["-DignoreList=".len()..].split(',').any(|x| x == jar) {
+            a.push(',');
+            a.push_str(jar);
+        }
+    }
+}
+
 pub async fn run_shell(command: &str, cwd: &std::path::Path, a: &[(String, String)], b: &[(String, String)]) -> Result<Option<i32>> {
     let mut cmd = if cfg!(windows) {
         let mut c = tokio::process::Command::new("cmd");
@@ -377,6 +393,15 @@ pub async fn run_shell(command: &str, cwd: &std::path::Path, a: &[(String, Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn game_jar_is_added_to_ignore_list_once() {
+        let mut a = vec!["-Dx=1".to_string(), "-DignoreList=asm,forge-,1.20.1-forge-47.3.39.jar".to_string()];
+        super::ignore_game_jar(&mut a, "1.20.1.jar");
+        super::ignore_game_jar(&mut a, "1.20.1.jar");
+        assert_eq!(a[1], "-DignoreList=asm,forge-,1.20.1-forge-47.3.39.jar,1.20.1.jar");
+        assert_eq!(a[0], "-Dx=1");
+    }
+
     #[test]
     fn server_addresses_are_parsed_strictly() {
         assert_eq!(parse_server("play.example.com"), Some(("play.example.com".into(), 25565)));
